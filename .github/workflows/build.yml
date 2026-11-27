@@ -1,0 +1,414 @@
+name: Build AutoQueue APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Write project files
+        run: |
+          mkdir -p AutoQueue && cd AutoQueue
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "AutoQueue"
+          include(":app")
+          EOF_FILE
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF_FILE
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.autoqueue"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.autoqueue"
+                  minSdk = 30            // AccessibilityService.takeScreenshot needs Android 11+
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("com.google.mlkit:text-recognition:16.0.1") // on-device OCR, works offline
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <package android:name="com.epicgames.fortnite" />
+                  <package android:name="com.epicgames.launcher" />
+              </queries>
+              <application android:label="AutoQueue" android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".AutoTapService"
+                      android:exported="false"
+                      android:label="AutoQueue Tapper"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                                 android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/res/xml/accessibility_service_config.xml)
+          cat > app/src/main/res/xml/accessibility_service_config.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/res/values/strings.xml)
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <resources>
+              <string name="service_desc">Reads on-screen text and taps matching buttons (Zero Build, Squads, Ready) so you do not have to.</string>
+          </resources>
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/example/autoqueue/AutoTapService.kt)
+          cat > app/src/main/java/com/example/autoqueue/AutoTapService.kt <<'EOF_FILE'
+          package com.example.autoqueue
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Path
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Display
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Toast
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.Text
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+          /**
+           * Auto-queue: repeatedly screenshots the screen, OCRs it, and taps the on-screen text that
+           * matches the current step. Edit LOBBY_STEPS / FULL_STEPS / DISMISS below if Fortnite renames its buttons.
+           */
+          class AutoTapService : AccessibilityService() {
+
+              companion object {
+                  @Volatile var instance: AutoTapService? = null
+
+                  private enum class Zone { ANY, TOP, BOTTOM }
+
+                  private class Step(
+                      val label: String,
+                      val targets: List<String>,          // text to tap (priority order)
+                      val openers: List<String> = emptyList(), // text to tap if target isn't visible yet
+                      val optional: Boolean = false,
+                      val maxTicks: Int = 10,             // ~1.5s each
+                      val zone: Zone = Zone.ANY,          // TOP = only top of screen (tabs), BOTTOM = lower part (buttons)
+                      val swipe: Boolean = false          // if the text isn't visible, swipe around to find it
+                  )
+
+                  // The tab that shows the lobby (top of screen). Change the words if your tab is named differently.
+                  private val LOBBY_TAB = Step("Lobby tab", listOf("LOBBY", "PLAY"), maxTicks = 130, zone = Zone.TOP, swipe = true)
+
+                  // Mode 1: open the lobby tab, then tap Ready/Play (button is in the lower part of the screen)
+                  private val LOBBY_STEPS = listOf(
+                      LOBBY_TAB,
+                      Step("Ready", listOf("READY", "PLAY"), maxTicks = 20, zone = Zone.BOTTOM)
+                  )
+                  // Mode 2: lobby tab, then pick Zero Build > Squads, then Ready
+                  private val FULL_STEPS = listOf(
+                      LOBBY_TAB,
+                      Step("Zero Build", listOf("ZERO BUILD"), openers = listOf("BATTLE ROYALE"), maxTicks = 20),
+                      Step("Squads", listOf("SQUADS"), maxTicks = 10),
+                      Step("Accept", listOf("ACCEPT", "CONFIRM"), optional = true, maxTicks = 4),
+                      Step("Ready", listOf("READY", "PLAY"), maxTicks = 10, zone = Zone.BOTTOM)
+                  )
+                  private val DISMISS = listOf("TAP TO CONTINUE", "SKIP")
+                  private const val MAX_TOTAL_TICKS = 200
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+
+              private var steps = LOBBY_STEPS
+              private var screenH = 0
+              private var screenW = 0
+              private var swipeCount = 0
+              private var auto = false
+              private var stepIdx = 0
+              private var ticksOnStep = 0
+              private var openerTaps = 0
+              private var ticksTotal = 0
+
+              // ---------- public API ----------
+              fun startAuto(zeroBuildSquads: Boolean = false) {
+                  cancelAll()
+                  steps = if (zeroBuildSquads) FULL_STEPS else LOBBY_STEPS
+                  auto = true; stepIdx = 0; ticksOnStep = 0; openerTaps = 0; ticksTotal = 0; swipeCount = 0
+                  toast("Started. Waiting for the Fortnite lobby...")
+                  scheduleNext(5000)
+              }
+
+              fun cancelAll() {
+                  auto = false
+                  handler.removeCallbacksAndMessages(null)
+              }
+
+              // ---------- main loop ----------
+              private fun scheduleNext(delayMs: Long) {
+                  if (auto) handler.postDelayed({ captureAndAct() }, delayMs)
+              }
+
+              private fun captureAndAct() {
+                  if (!auto) return
+                  takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : AccessibilityService.TakeScreenshotCallback {
+                      override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                          val hw = result.hardwareBuffer
+                          val bmp = Bitmap.wrapHardwareBuffer(hw, result.colorSpace)
+                              ?.copy(Bitmap.Config.ARGB_8888, false)
+                          hw.close()
+                          if (bmp == null) { scheduleNext(1500); return }
+                          screenH = bmp.height
+                          screenW = bmp.width
+                          recognizer.process(InputImage.fromBitmap(bmp, 0))
+                              .addOnSuccessListener { handleText(it) }
+                              .addOnFailureListener { scheduleNext(1500) }
+                      }
+                      override fun onFailure(errorCode: Int) { scheduleNext(1500) }
+                  })
+              }
+
+              private fun handleText(text: Text) {
+                  if (!auto) return
+                  val lines = text.textBlocks.flatMap { it.lines }
+                  ticksTotal++
+                  if (ticksTotal > MAX_TOTAL_TICKS) { finish("Timed out. Stopped."); return }
+
+                  // Clear "tap to continue" style prompts first
+                  find(lines, DISMISS)?.let { tapLine(it); scheduleNext(1500); return }
+
+                  val step = steps[stepIdx]
+                  val hit = find(lines, step.targets, step.zone)
+                  if (hit != null) {
+                      tapLine(hit)
+                      toast("Tapped: ${step.label}")
+                      if (!advance()) return
+                      scheduleNext(2000)
+                      return
+                  }
+
+                  ticksOnStep++
+                  // Not visible yet: scroll around (tab bar, then whole page, both directions) every other tick
+                  if (step.swipe && ticksOnStep >= 4 && ticksOnStep % 2 == 0 && swipeCount < 16) {
+                      swipe(swipeCount++)
+                      scheduleNext(1800)
+                      return
+                  }
+                  if (openerTaps < 2) {
+                      find(lines, step.openers)?.let { tapLine(it); openerTaps++; scheduleNext(2000); return }
+                  }
+                  if (ticksOnStep >= step.maxTicks) {
+                      if (step.optional) {
+                          if (!advance()) return
+                      } else {
+                          finish("Couldn't find \"${step.label}\" (${step.targets.joinToString(" / ")}) on screen. Stopped.")
+                          return
+                      }
+                  }
+                  scheduleNext(1500)
+              }
+
+              /** Move to the next step. Returns false (and finishes) when all steps are done. */
+              private fun advance(): Boolean {
+                  stepIdx++; ticksOnStep = 0; openerTaps = 0; swipeCount = 0
+                  if (stepIdx >= steps.size) { finish("Done. Tapped Ready."); return false }
+                  return true
+              }
+
+              private fun finish(msg: String) {
+                  auto = false
+                  handler.removeCallbacksAndMessages(null)
+                  toast(msg)
+              }
+
+              // ---------- helpers ----------
+              private fun find(lines: List<Text.Line>, keys: List<String>, zone: Zone = Zone.ANY): Text.Line? {
+                  for (k in keys) {
+                      val re = Regex("\\b" + Regex.escape(k) + "\\b")
+                      val matches = lines.filter {
+                          val box = it.boundingBox
+                          box != null && re.containsMatchIn(it.text.uppercase()) && when (zone) {
+                              Zone.ANY -> true
+                              Zone.TOP -> box.centerY() < screenH * 0.25
+                              Zone.BOTTOM -> box.centerY() > screenH * 0.40
+                          }
+                      }
+                      if (matches.isNotEmpty()) return matches.minByOrNull { it.text.length } // most exact line
+                  }
+                  return null
+              }
+
+              private fun tapLine(line: Text.Line) {
+                  val box = line.boundingBox ?: return
+                  tapOnce(box.exactCenterX(), box.exactCenterY())
+              }
+
+              /** i%2 picks direction; (i%4)<2 swipes the top tab bar, otherwise the middle of the page. */
+              private fun swipe(i: Int) {
+                  if (screenW == 0 || screenH == 0) return
+                  val w = screenW.toFloat()
+                  val h = screenH.toFloat()
+                  val y = if (i % 4 < 2) h * 0.12f else h * 0.5f
+                  val leftward = i % 2 == 0
+                  val x1 = if (leftward) w * 0.8f else w * 0.2f
+                  val x2 = if (leftward) w * 0.2f else w * 0.8f
+                  val path = Path().apply { moveTo(x1, y); lineTo(x2, y) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0, 400))
+                      .build()
+                  dispatchGesture(gesture, null, null)
+              }
+
+              private fun tapOnce(x: Float, y: Float) {
+                  val path = Path().apply { moveTo(x, y) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
+                      .build()
+                  dispatchGesture(gesture, null, null)
+              }
+
+              private fun toast(msg: String) =
+                  Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+
+              override fun onServiceConnected() { instance = this }
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() { cancelAll() }
+              override fun onUnbind(intent: Intent?): Boolean {
+                  cancelAll(); instance = null
+                  return super.onUnbind(intent)
+              }
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/example/autoqueue/MainActivity.kt)
+          cat > app/src/main/java/com/example/autoqueue/MainActivity.kt <<'EOF_FILE'
+          package com.example.autoqueue
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.*
+
+          class MainActivity : android.app.Activity() {
+
+              private val fortnitePkgs = listOf("com.epicgames.fortnite", "com.epicgames.launcher")
+
+              private fun launchIntent(): Intent? =
+                  fortnitePkgs.firstNotNullOfOrNull { packageManager.getLaunchIntentForPackage(it) }
+
+              private fun btn(label: String, action: () -> Unit) = Button(this).apply {
+                  text = label; setOnClickListener { action() }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val status = TextView(this)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 48, 48, 48)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "One-time setup: enable \"AutoQueue Tapper\" in Accessibility settings.\n" +
+                          "Then press the top button. The app launches Fortnite, waits for the lobby, " +
+                          "and taps Ready by reading the screen. No coordinates needed."
+                  })
+                  root.addView(btn("Open Accessibility settings") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  })
+                  fun go(zeroBuild: Boolean) {
+                      val svc = AutoTapService.instance
+                      val intent = launchIntent()
+                      when {
+                          svc == null -> status.text = "Enable the AutoQueue service in Accessibility settings first."
+                          intent == null -> status.text = "Fortnite / Epic Games app not installed."
+                          else -> { startActivity(intent); svc.startAuto(zeroBuild) }
+                      }
+                  }
+                  root.addView(btn("Launch Fortnite, go to lobby & Ready up") { go(false) })
+                  root.addView(btn("Same, but pick Zero Build Squads first") { go(true) })
+                  root.addView(btn("Cancel") {
+                      AutoTapService.instance?.cancelAll()
+                      status.text = "Cancelled."
+                  })
+                  root.addView(btn("Just launch Fortnite") {
+                      val i = launchIntent()
+                      if (i != null) startActivity(i) else status.text = "Fortnite / Epic Games app not installed."
+                  })
+                  root.addView(status)
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+          }
+          EOF_FILE
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        working-directory: AutoQueue
+        run: gradle assembleDebug --no-daemon
+
+      - name: Keep APK as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoQueue-apk
+          path: AutoQueue/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish APK to Releases (easy phone download)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: AutoQueue build ${{ github.run_number }}
+          files: AutoQueue/app/build/outputs/apk/debug/app-debug.apk
